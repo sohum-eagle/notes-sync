@@ -2,7 +2,7 @@
 
 Wispr has no API key or webhook: Notetaker notes are readable only through its MCP server, which
 uses OAuth. This module keeps ONE signed-in Wispr account's tokens in a JSON file and refreshes
-them. The file lives on a Railway volume (WISPR_TOKEN_PATH, default /data/wispr_token.json) so it
+them. The file lives on a Railway volume (its mount path, or WISPR_TOKEN_PATH) so it
 survives redeploys, and Wispr may hand out a new refresh token each time the old one is used.
 
 One-time sign-in (either):
@@ -19,7 +19,8 @@ MCP_URL       = "https://api.wisprflow.ai/connect/mcp"
 AUTH          = "https://mcp-auth.wisprflow.com/oauth2"
 SCOPE         = "openid offline_access email profile"
 DEVICE_GRANT  = "urn:ietf:params:oauth:grant-type:device_code"
-TOKEN_PATH    = os.environ.get("WISPR_TOKEN_PATH", "/data/wispr_token.json")
+TOKEN_PATH    = os.environ.get("WISPR_TOKEN_PATH") or os.path.join(
+    os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "wispr_token.json")  # Railway sets this
 ALLOWED_EMAIL = os.environ.get("WISPR_ALLOWED_EMAIL", "sohum@eagleeng.com").strip().lower()
 
 
