@@ -5,12 +5,12 @@ uses OAuth. This module keeps ONE signed-in Wispr account's tokens in a JSON fil
 them. The file lives on a Railway volume (its mount path, or WISPR_TOKEN_PATH) so it
 survives redeploys, and Wispr may hand out a new refresh token each time the old one is used.
 
-One-time sign-in (either):
-  - open https://<app>/wispr/connect and approve (the deployed app), or
-  - run `python wispr_auth.py` here and approve the link it prints.
+One-time sign-in: open https://<app>/wispr/connect, sign in to Wispr, approve. Wispr sends you back
+to /wispr/callback, which saves the tokens. (`python wispr_auth.py` does a device-code sign-in instead.)
 Only WISPR_ALLOWED_EMAIL's Wispr account is accepted, so a stranger can't swap in theirs.
 """
-import base64, fcntl, json, os, time
+import base64, fcntl, hashlib, json, os, secrets, time
+from urllib.parse import urlencode
 from contextlib import contextmanager
 
 import httpx
@@ -22,6 +22,9 @@ DEVICE_GRANT  = "urn:ietf:params:oauth:grant-type:device_code"
 TOKEN_PATH    = os.environ.get("WISPR_TOKEN_PATH") or os.path.join(
     os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "wispr_token.json")  # Railway sets this
 ALLOWED_EMAIL = os.environ.get("WISPR_ALLOWED_EMAIL", "sohum@eagleeng.com").strip().lower()
+PUBLIC_URL    = f"https://{os.environ.get('RAILWAY_PUBLIC_DOMAIN', 'notes-sync-production.up.railway.app')}"
+REDIRECT_URI  = os.environ.get("WISPR_REDIRECT_URI") or f"{PUBLIC_URL}/wispr/callback"
+PENDING_PATH  = os.path.join(os.path.dirname(TOKEN_PATH) or ".", "wispr_pending.json")
 
 
 class NotConnected(Exception):
@@ -61,15 +64,19 @@ def _save(data):
 
 
 def _client_id():
-    """Our registered OAuth client (dynamic registration, public client, no secret)."""
-    cid = os.environ.get("WISPR_CLIENT_ID") or load().get("client_id")
-    if cid:
-        return cid
+    """Our registered OAuth client (dynamic registration, public client, no secret).
+    Re-registers if the stored one was made for another redirect URI."""
+    env = os.environ.get("WISPR_CLIENT_ID")
+    if env:
+        return env
+    data = load()
+    if data.get("client_id") and data.get("client_redirect") == REDIRECT_URI:
+        return data["client_id"]
     r = httpx.post(f"{AUTH}/register", timeout=30, json={
         "client_name": "Eagle Notes Sync",
-        "grant_types": [DEVICE_GRANT, "refresh_token"],
+        "grant_types": ["authorization_code", "refresh_token", DEVICE_GRANT],
         "response_types": ["code"],
-        "redirect_uris": ["http://127.0.0.1:8765/callback"],
+        "redirect_uris": [REDIRECT_URI],
         "token_endpoint_auth_method": "none",
         "scope": SCOPE,
     })
@@ -77,7 +84,7 @@ def _client_id():
     cid = r.json()["client_id"]
     with _locked():
         data = load()
-        data["client_id"] = cid
+        data["client_id"], data["client_redirect"] = cid, REDIRECT_URI
         _save(data)
     return cid
 
@@ -122,18 +129,67 @@ def finish_device_flow(flow):
             continue
         if err:
             raise NotConnected(f"Wispr sign-in failed: {err}")
-        email = _email_from_id_token(body.get("id_token", ""))
-        if ALLOWED_EMAIL and email != ALLOWED_EMAIL:
-            raise NotConnected(f"Signed in as {email or 'unknown'}, expected {ALLOWED_EMAIL}. Not saved.")
-        if not body.get("refresh_token"):
-            raise NotConnected("Wispr gave no refresh token (offline_access refused). Not saved.")
-        with _locked():
-            _save({"client_id": flow["client_id"], "email": email,
-                   "refresh_token": body["refresh_token"], "access_token": body["access_token"],
-                   "expires_at": time.time() + int(body.get("expires_in", 3600)),
-                   "connected_at": time.time(), "refreshes": 0, "rotations": 0})
-        return email
+        return _accept(flow["client_id"], body)
     raise NotConnected("The sign-in code expired (5 minutes). Start again.")
+
+
+def _accept(client_id, body):
+    """Check whose account the tokens are for, then save them. Returns the email."""
+    email = _email_from_id_token(body.get("id_token", ""))
+    if ALLOWED_EMAIL and email != ALLOWED_EMAIL:
+        raise NotConnected(f"Signed in as {email or 'unknown'}, expected {ALLOWED_EMAIL}. Not saved.")
+    if not body.get("refresh_token"):
+        raise NotConnected("Wispr gave no refresh token (offline_access refused). Not saved.")
+    with _locked():
+        old = load()
+        _save({"client_id": client_id, "client_redirect": old.get("client_redirect"), "email": email,
+               "refresh_token": body["refresh_token"], "access_token": body["access_token"],
+               "expires_at": time.time() + int(body.get("expires_in", 3600)),
+               "connected_at": time.time(), "refreshes": 0, "rotations": 0})
+    return email
+
+
+def start_browser_flow():
+    """Sign-in step 1 (what /wispr/connect does): the Wispr sign-in URL, with PKCE."""
+    cid = _client_id()
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+    with _locked():
+        try:
+            with open(PENDING_PATH) as f:
+                pending = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            pending = {}
+        pending = {k: v for k, v in pending.items() if v["at"] > time.time() - 900}  # 15 min
+        pending[state] = {"verifier": verifier, "client_id": cid, "at": time.time()}
+        with open(PENDING_PATH, "w") as f:
+            json.dump(pending, f)
+    return f"{AUTH}/authorize?" + urlencode({
+        "response_type": "code", "client_id": cid, "redirect_uri": REDIRECT_URI, "scope": SCOPE,
+        "state": state, "code_challenge": challenge, "code_challenge_method": "S256", "resource": MCP_URL})
+
+
+def finish_browser_flow(state, code):
+    """Sign-in step 2 (/wispr/callback): trade the code for tokens and save them. Returns the email."""
+    with _locked():
+        try:
+            with open(PENDING_PATH) as f:
+                pending = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            pending = {}
+        entry = pending.pop(state, None)
+        with open(PENDING_PATH, "w") as f:
+            json.dump(pending, f)
+    if not entry or entry["at"] < time.time() - 900:
+        raise NotConnected("This sign-in link is old or was already used. Open /wispr/connect again.")
+    r = httpx.post(f"{AUTH}/token", timeout=30, data={
+        "grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT_URI,
+        "client_id": entry["client_id"], "code_verifier": entry["verifier"], "resource": MCP_URL})
+    body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    if r.status_code >= 400 or "access_token" not in body:
+        raise NotConnected(f"Wispr refused the sign-in: {body.get('error') or r.status_code} {body.get('error_description', '')}")
+    return _accept(entry["client_id"], body)
 
 
 def access_token():

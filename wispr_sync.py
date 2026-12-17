@@ -11,6 +11,10 @@ to the token file, so a meeting is posted (and emailed) once.
   python wispr_sync.py                       # normal run
   python wispr_sync.py --since 2026-12-14    # backfill
   python wispr_sync.py --dry-run             # print what would post, write nothing
+
+Until it is switched live (POST /wispr-sync?go=1, once the preview looks right), every run is a
+preview: it reads Wispr and records counts and field names (no content) for /wispr/status, and
+posts nothing.
 """
 import fcntl, json, os, time
 from datetime import datetime, timedelta, timezone
@@ -165,11 +169,16 @@ def search(mcp, since):
     return out
 
 
-def attendees(mcp, mid):
+def attendees(mcp, mid, preview=None):
     """[{'email','name'}] from the enriched participants (get_meeting has no emails)."""
     res = mcp.call("get_meeting_participants_enriched", {"meeting_id": mid})
+    parts = _items(res, "participants", "attendees", "people")
+    if preview is not None:
+        preview["shapes"].setdefault("participants_result", _shape(res))
+        if parts:
+            preview["shapes"].setdefault("participant", _shape(parts[0]))
     out = []
-    for p in _items(res, "participants", "attendees", "people"):
+    for p in parts:
         emails = p.get("emails") or ([p["email"]] if p.get("email") else [])
         name = _first(p, "name", "display_name") or ""
         for e in emails:
@@ -200,12 +209,25 @@ def _save_state(state):
 
 
 def last_run():
-    return _load_state().get("last_run")
+    st = _load_state()
+    return {"live": bool(st.get("live")), "last_run": st.get("last_run"), "preview": st.get("preview"),
+            "meetings_handled": len(st.get("done", {}))}
 
 
 # ── The sync ─────────────────────────────────────────────────────────────────
-def sync(since=None, dry_run=False):
-    """Returns (posted, skipped). One run at a time across workers (file lock)."""
+def _shape(d):
+    return {k: type(v).__name__ for k, v in d.items()} if isinstance(d, dict) else type(d).__name__
+
+
+def go_live():
+    state = _load_state()
+    state["live"] = True
+    _save_state(state)
+
+
+def sync(since=None, dry_run=None):
+    """Returns (posted, skipped). One run at a time across workers (file lock).
+    dry_run None means: preview until switched live."""
     if since is None:
         since = _iso(datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS))
     elif len(since) == 10:  # YYYY-MM-DD
@@ -218,28 +240,41 @@ def sync(since=None, dry_run=False):
         return 0, 0
     started = time.time()
     state = _load_state()
+    if dry_run is None:
+        dry_run = not state.get("live")
     done = state.setdefault("done", {})
+    preview = {"meetings": 0, "with_summary": 0, "with_external_email": 0, "shapes": {}}
     posted = skipped = waiting = 0
     error = None
     mcp = None
     try:
         mcp = MCP(access_token()).open()
-        for m in search(mcp, since):
+        preview["tools"] = sorted(mcp.tools)
+        found = search(mcp, since)
+        preview["meetings"] = len(found)
+        if found:
+            preview["shapes"]["search_item"] = _shape(found[0])
+        for m in found:
             mid = meeting_id(m)
             if not mid or (mid in done and not dry_run):
                 continue
             title = (_first(m, "title", "name") or "Meeting").strip()
             full = mcp.call("get_meeting", {"meeting_id": mid})
+            preview["shapes"].setdefault("meeting", _shape(full))
             summary = _text(_first(full, "summary", "summary_markdown", "ai_summary"))
             if not summary:
                 waiting += 1  # still processing: try again next run
                 continue
             title = (_first(full, "title", "name") or title).strip()
             url = _first(full, "share_link", "url", "web_url") or _first(m, "share_link") or ""
-            people = attendees(mcp, mid)
+            people = attendees(mcp, mid, preview)
             if dry_run:
                 ext = [p["email"] for p in people if "eagleeng.com" not in p["email"].lower()]
-                print(f"[dry-run] {title} | {len(summary)} chars | external: {ext} | {url}", flush=True)
+                preview["with_summary"] += 1
+                preview["with_external_email"] += bool(ext)
+                preview.setdefault("has_link", 0)
+                preview["has_link"] += bool(url)
+                print(f"[preview] {title} | {len(summary)} chars | external: {ext} | {url}", flush=True)
                 continue
             from main import _sync_note_to_people
             names = _sync_note_to_people(people, title, summary, url,
@@ -260,11 +295,14 @@ def sync(since=None, dry_run=False):
     finally:
         if mcp:
             mcp.close()
-        if not dry_run:
-            state["last_run"] = {"at": _iso(datetime.now(timezone.utc)), "since": since,
-                                 "posted": posted, "skipped": skipped, "waiting": waiting,
-                                 "seconds": round(time.time() - started), "error": error}
-            _save_state(state)
+        run = {"at": _iso(datetime.now(timezone.utc)), "since": since, "mode": "preview" if dry_run else "live",
+               "posted": posted, "skipped": skipped, "waiting": waiting,
+               "seconds": round(time.time() - started), "error": error}
+        if dry_run:
+            preview.update(at=run["at"], since=since, error=error, waiting=waiting)
+            state["preview"] = preview
+        state["last_run"] = run
+        _save_state(state)
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
     print(f"[wispr] done: {posted} posted, {skipped} skipped, {waiting} waiting for a summary", flush=True)
@@ -277,4 +315,4 @@ if __name__ == "__main__":
     ap.add_argument("--since", help="YYYY-MM-DD or ISO time (default: last WISPR_LOOKBACK_HOURS)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    sync(since=a.since, dry_run=a.dry_run)
+    sync(since=a.since, dry_run=True if a.dry_run else None)

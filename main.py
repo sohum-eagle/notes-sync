@@ -528,27 +528,29 @@ def _wispr_page(body):
 
 @app.route("/wispr/connect")
 def wispr_connect():
+    """Step 1 of the one-time sign-in: send the browser to Wispr."""
     import wispr_auth
+    from flask import redirect
     if not wispr_auth.storage_ok():
-        return _wispr_page("<h2>One more step first</h2><p>Add a Railway volume to this service, "
-                           "mount path <b>/data</b>, then reload this page.</p>"), 503
-    flow = wispr_auth.start_device_flow()
+        return _wispr_page("<h2>One more step first</h2><p>Add a Railway volume to this service "
+                           "(mount path <b>/data</b>), then reload this page.</p>"), 503
+    return redirect(wispr_auth.start_browser_flow())
 
-    def finish():
-        try:
-            email = wispr_auth.finish_device_flow(flow)
-            print(f"[wispr] connected as {email}; backfilling {WISPR_BACKFILL_DAYS} days", flush=True)
-            since = (datetime.now(timezone.utc) - timedelta(days=WISPR_BACKFILL_DAYS)).strftime("%Y-%m-%dT00:00:00Z")
-            _wispr_cycle(since=since)
-        except Exception as e:
-            print(f"[wispr] connect failed: {e}", flush=True)
 
-    threading.Thread(target=finish, daemon=True).start()
-    return _wispr_page(
-        f"<h2>Connect Wispr Flow</h2><p>1. Tap: <a href='{flow['link']}'><b>Approve in Wispr</b></a></p>"
-        f"<p>2. Sign in as {wispr_auth.ALLOWED_EMAIL} and approve (code <b>{flow['code']}</b>). "
-        f"You have {flow['expires_in'] // 60} minutes.</p>"
-        f"<p>3. Check <a href='/wispr/status'>status</a>: it should say connected.</p>")
+@app.route("/wispr/callback")
+def wispr_callback():
+    """Step 2: Wispr sends the browser back here with a code; save the tokens."""
+    import wispr_auth
+    if request.args.get("error"):
+        return _wispr_page(f"<h2>Wispr said no</h2><p>{request.args.get('error')}: "
+                           f"{request.args.get('error_description', '')}</p><p><a href='/wispr/connect'>Try again</a></p>"), 400
+    try:
+        email = wispr_auth.finish_browser_flow(request.args.get("state", ""), request.args.get("code", ""))
+    except Exception as e:
+        return _wispr_page(f"<h2>Not connected</h2><p>{e}</p><p><a href='/wispr/connect'>Try again</a></p>"), 400
+    since = (datetime.now(timezone.utc) - timedelta(days=WISPR_BACKFILL_DAYS)).strftime("%Y-%m-%dT00:00:00Z")
+    threading.Thread(target=_wispr_cycle, kwargs={"since": since}, daemon=True).start()
+    return _wispr_page(f"<h2>&#9989; Wispr connected</h2><p>Signed in as {email}. You can close this tab.</p>")
 
 
 @app.route("/wispr/status")
@@ -565,8 +567,12 @@ def wispr_status():
 
 @app.route("/wispr-sync", methods=["POST"])
 def wispr_sync_route():
-    since = request.args.get("since")
-    _wispr_cycle(since=since)
+    """Run now. ?since=YYYY-MM-DD to backfill; ?go=1 switches from preview to live posting."""
+    import wispr_auth
+    if request.args.get("go") == "1" and wispr_auth.storage_ok():
+        from wispr_sync import go_live
+        go_live()
+    _wispr_cycle(since=request.args.get("since"))
     import wispr_auth
     from wispr_sync import last_run
     return jsonify(last_run=last_run() if wispr_auth.storage_ok() else None)
