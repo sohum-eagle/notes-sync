@@ -169,24 +169,52 @@ def search(mcp, since):
     return out
 
 
-def attendees(mcp, mid, preview=None):
-    """[{'email','name'}] from the enriched participants (get_meeting has no emails)."""
+def _looks_like_name(name):
+    """Two or more words, not a placeholder like 'Speaker 2' or an email."""
+    n = name.lower()
+    return len(name.split()) >= 2 and "@" not in n and "speaker" not in n and "unknown" not in n
+
+
+def attendees(mcp, mid, preview=None, missing=None):
+    """[{'email','name'}] from the enriched participants (get_meeting has no emails).
+    Wispr often has no email for someone it only heard speak: then use the one Attio person
+    with that exact full name. Names still unmatched go into `missing`."""
     res = mcp.call("get_meeting_participants_enriched", {"meeting_id": mid})
     parts = _items(res, "participants", "attendees", "people")
     if preview is not None:
         preview["shapes"].setdefault("participants_result", _shape(res))
         if parts:
             preview["shapes"].setdefault("participant", _shape(parts[0]))
-    out = []
+    me = ((res.get("user") or {}).get("name") or "").strip().lower() if isinstance(res, dict) else ""
+    out, seen = [], set()
     for p in parts:
         emails = p.get("emails") or ([p["email"]] if p.get("email") else [])
-        name = _first(p, "name", "display_name") or ""
+        name = (_first(p, "name", "display_name") or "").strip()
+        found = ""
         for e in emails:
             if isinstance(e, dict):
                 e = e.get("email") or e.get("address") or ""
             if e and "@" in e:
-                out.append({"email": e, "name": name})
+                found = e
                 break
+        if found:
+            out.append({"email": found, "name": name})
+            continue
+        if (name.lower() in seen or name.lower() == me or not _looks_like_name(name)
+                or (p.get("relationship") or "").lower() in ("self", "colleague")):
+            continue
+        seen.add(name.lower())
+        from main import _attio_email_by_name
+        email = _attio_email_by_name(name)
+        if email:
+            out.append({"email": email, "name": name})
+            if preview is not None:
+                preview["matched_by_name"] = preview.get("matched_by_name", 0) + 1
+        else:
+            if missing is not None:
+                missing.append(name)
+            if preview is not None:
+                preview["unmatched_names"] = preview.get("unmatched_names", 0) + 1
     return out
 
 
@@ -201,7 +229,9 @@ def _load_state():
 
 def _save_state(state):
     cutoff = time.time() - KEEP_DONE_DAYS * 86400
-    state["done"] = {k: v for k, v in state.get("done", {}).items() if v.get("at", 0) > cutoff}
+    done = state.setdefault("done", {})  # prune in place: sync() holds a reference to this dict
+    for k in [k for k, v in done.items() if v.get("at", 0) <= cutoff]:
+        del done[k]
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w") as f:
         json.dump(state, f)
@@ -267,7 +297,8 @@ def sync(since=None, dry_run=None):
                 continue
             title = (_first(full, "title", "name") or title).strip()
             url = _first(full, "share_link", "url", "web_url") or _first(m, "share_link") or ""
-            people = attendees(mcp, mid, preview)
+            missing = []
+            people = attendees(mcp, mid, preview, missing)
             if dry_run:
                 ext = [p["email"] for p in people if "eagleeng.com" not in p["email"].lower()]
                 preview["with_summary"] += 1
@@ -281,6 +312,9 @@ def sync(since=None, dry_run=None):
                                          source="Wispr", dedup_ttl=DEDUP_LOCK_TTL)
             done[mid] = {"at": time.time(), "posted": len(names)}
             _save_state(state)  # after each meeting, so a crash never re-emails
+            if missing:
+                from main import _wispr_unmatched_email
+                _wispr_unmatched_email(title, missing, url)
             if names:
                 posted += 1
                 print(f"[wispr] posted: {title} -> {', '.join(names)}".encode("ascii", "replace").decode(), flush=True)

@@ -521,6 +521,46 @@ def _wispr_alert_once(reason):
                              f"Fix: open {PUBLIC_URL}/wispr/connect and approve."})
 
 
+def _attio_email_by_name(name):
+    """Email of the one Attio person whose full name is exactly `name`.
+    None unless exactly one person matches and they have exactly one email (no guessing)."""
+    key = f"name:{name.lower()}"
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached or None
+    try:
+        r = httpx.post("https://api.attio.com/v2/objects/people/records/query", headers=ATTIO, timeout=30,
+                       json={"filter": {"name": {"full_name": {"$eq": name}}}, "limit": 2})
+        if r.status_code >= 300:
+            print(f"[wispr] name lookup failed {r.status_code}: {r.text[:150]}", flush=True)
+            return None
+        rows = r.json().get("data", [])
+        emails = (rows[0].get("values", {}).get("email_addresses") or []) if len(rows) == 1 else []
+        email = (emails[0].get("email_address") or "").strip().lower() if len(emails) == 1 else ""
+        _cache_set(key, email)
+        return email or None
+    except Exception as e:
+        print(f"[wispr] name lookup error: {e}", flush=True)
+        return None
+
+
+def _wispr_unmatched_email(title, names, url):
+    """Tell Sohum which Wispr attendees could not be matched, so nothing drops silently."""
+    if not RESEND_API_KEY:
+        return
+    body = (f"Wispr note: {title}\n\nNot attached to (no email in Wispr, no single exact-name match in Attio): "
+            f"{', '.join(names)}\n\nAdd them in Attio by hand if they matter.")
+    if url:
+        body += f"\nLink: {url}"
+    try:
+        httpx.post("https://api.resend.com/emails", timeout=15,
+                   headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
+                   json={"from": "Notes Sync <onboarding@resend.dev>", "to": [NOTIFY_EMAIL],
+                         "subject": f"Wispr note needs attendees: {title}", "text": body})
+    except Exception as e:
+        print(f"[wispr] unmatched email failed: {e}", flush=True)
+
+
 def _wispr_page(body):
     return (f"<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<body style='font:18px/1.5 system-ui;max-width:32em;margin:2em auto;padding:0 1em'>{body}</body>")
