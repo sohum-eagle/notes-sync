@@ -1,5 +1,5 @@
 import os, hmac, hashlib, sys, time, threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 # Simple TTL cache: key -> (value, expiry_timestamp)
 _cache = {}
@@ -464,12 +464,112 @@ def _granola_scheduler():
             except FileExistsError:
                 pass  # another worker already owns this cycle
             else:
-                from granola_sync import sync
-                done, skipped = sync()
-                print(f"[scheduler] cycle {cycle_id}: {done} created, {skipped} skipped", flush=True)
+                try:
+                    from granola_sync import sync
+                    done, skipped = sync()
+                    print(f"[scheduler] cycle {cycle_id}: {done} created, {skipped} skipped", flush=True)
+                except Exception as e:
+                    print(f"[scheduler] granola error: {e}", flush=True)
+                _wispr_cycle()  # own error handling: a Wispr problem never stops Granola
         except Exception as e:
             print(f"[scheduler] error: {e}", flush=True)
         time.sleep(60)  # re-check each minute; cycle_id ensures one run per window
+
+
+# ── Wispr Flow Notetaker ────────────────────────────────────────────────────
+# No webhook or API key exists: notes come from Wispr's MCP server with a one-time sign-in at
+# /wispr/connect, tokens kept on the Railway volume (wispr_auth.py). Same Attio posts and email.
+PUBLIC_URL = f"https://{os.environ.get('RAILWAY_PUBLIC_DOMAIN', 'notes-sync-production.up.railway.app')}"
+WISPR_BACKFILL_DAYS = 14
+
+
+def _wispr_cycle(since=None):
+    """One Wispr sync. Silent until connected; emails once a day if the sign-in dies."""
+    try:
+        import wispr_auth
+        if not wispr_auth.storage_ok():
+            return
+        data = wispr_auth.load()
+        if not (data.get("refresh_token") or data.get("dead")):
+            return  # never connected: nothing to do
+        from wispr_sync import sync as wispr_sync
+        posted, skipped = wispr_sync(since=since)
+        print(f"[scheduler] wispr: {posted} posted, {skipped} skipped", flush=True)
+    except Exception as e:
+        print(f"[scheduler] wispr error: {e}", flush=True)
+        try:
+            import wispr_auth
+            if isinstance(e, wispr_auth.NotConnected) and wispr_auth.load().get("dead"):
+                _wispr_alert_once(str(e))
+        except Exception:
+            pass
+
+
+def _wispr_alert_once(reason):
+    flag = f"/tmp/wispr_alert_{datetime.now(timezone.utc):%Y%m%d}"
+    try:
+        open(flag, "x").close()
+    except FileExistsError:
+        return
+    if not RESEND_API_KEY:
+        return
+    httpx.post("https://api.resend.com/emails", timeout=15,
+               headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
+               json={"from": "Notes Sync <onboarding@resend.dev>", "to": [NOTIFY_EMAIL],
+                     "subject": "Wispr sync stopped: sign in again",
+                     "text": f"Wispr notes are not syncing ({reason}).\n\n"
+                             f"Fix: open {PUBLIC_URL}/wispr/connect and approve."})
+
+
+def _wispr_page(body):
+    return (f"<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+            f"<body style='font:18px/1.5 system-ui;max-width:32em;margin:2em auto;padding:0 1em'>{body}</body>")
+
+
+@app.route("/wispr/connect")
+def wispr_connect():
+    import wispr_auth
+    if not wispr_auth.storage_ok():
+        return _wispr_page("<h2>One more step first</h2><p>Add a Railway volume to this service, "
+                           "mount path <b>/data</b>, then reload this page.</p>"), 503
+    flow = wispr_auth.start_device_flow()
+
+    def finish():
+        try:
+            email = wispr_auth.finish_device_flow(flow)
+            print(f"[wispr] connected as {email}; backfilling {WISPR_BACKFILL_DAYS} days", flush=True)
+            since = (datetime.now(timezone.utc) - timedelta(days=WISPR_BACKFILL_DAYS)).strftime("%Y-%m-%dT00:00:00Z")
+            _wispr_cycle(since=since)
+        except Exception as e:
+            print(f"[wispr] connect failed: {e}", flush=True)
+
+    threading.Thread(target=finish, daemon=True).start()
+    return _wispr_page(
+        f"<h2>Connect Wispr Flow</h2><p>1. Tap: <a href='{flow['link']}'><b>Approve in Wispr</b></a></p>"
+        f"<p>2. Sign in as {wispr_auth.ALLOWED_EMAIL} and approve (code <b>{flow['code']}</b>). "
+        f"You have {flow['expires_in'] // 60} minutes.</p>"
+        f"<p>3. Check <a href='/wispr/status'>status</a>: it should say connected.</p>")
+
+
+@app.route("/wispr/status")
+def wispr_status():
+    """Connection health only: no meeting titles or notes (this URL is public)."""
+    import wispr_auth
+    from wispr_sync import last_run
+    data = wispr_auth.load() if wispr_auth.storage_ok() else {}
+    return jsonify(volume=wispr_auth.storage_ok(), connected=bool(data.get("refresh_token")),
+                   email=data.get("email"), dead=data.get("dead"),
+                   refreshes=data.get("refreshes"), token_rotations=data.get("rotations"),
+                   last_run=last_run() if wispr_auth.storage_ok() else None)
+
+
+@app.route("/wispr-sync", methods=["POST"])
+def wispr_sync_route():
+    since = request.args.get("since")
+    _wispr_cycle(since=since)
+    import wispr_auth
+    from wispr_sync import last_run
+    return jsonify(last_run=last_run() if wispr_auth.storage_ok() else None)
 
 # Only run under Railway (or when explicitly enabled) so local script runs and
 # tests don't spawn it.
